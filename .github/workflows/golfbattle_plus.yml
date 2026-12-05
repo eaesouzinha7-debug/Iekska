@@ -1,0 +1,573 @@
+# .github/workflows/golfbattle_plus.yml
+#
+# KS NEXUS -- Golf Battle (games.onebutton.golfbattle 2.26.0 / 868) -- Hole in One
+#
+# Menu flutuante "L" com UM botao: Hole in One. Ao tocar, teleporta a bola
+# pra posicao do buraco via campos reais do il2cpp (ballPosition/holePosition/
+# SetBallPosition -- nomes confirmados no metadata desta build, ver
+# DOSSIE_GOLFBATTLE.md). SEM Dobby, sem hook de funcao -- so leitura/escrita
+# de campo pela API publica do il2cpp, que e o mesmo mecanismo seguro usado
+# no resto do projeto.
+#
+# ESTADO HONESTO: os NOMES (SetBallPosition, holePosition, HoleTrigger) sao
+# reais, confirmados na string table do metadata. O que NAO esta confirmado
+# ainda: qual classe exatamente e dona de cada um, quantos parametros
+# SetBallPosition espera de verdade, e se e instance ou static method. Por
+# isso cada toque no botao escreve um relatorio detalhado em
+# Documents/ks_nexus_diag.log -- a acao E o diagnostico ao mesmo tempo. Roda,
+# toca o botao durante uma tacada, puxa o log e manda pro KS NEXUS se nao
+# funcionar de primeira.
+#
+# Depois de salvar: aba Actions > "KS NEXUS - Golf Battle (dylib)" > Run workflow.
+# Ao terminar, baixe o artifact "GolfBattlePlus" (contem GolfBattlePlus.dylib).
+# Injeta do mesmo jeito que ja injeta outros dylibs (StreamFlixPlus etc).
+
+name: KS NEXUS - Golf Battle (dylib)
+on: workflow_dispatch
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - name: Criar main.mm
+        run: |
+          mkdir -p src
+          cat > src/main.mm <<'KSNEXUS_EOF'
+          // main.mm — golfbattle.app / games.onebutton.golfbattle 2.26.0 (868)
+          //
+          // Menu flutuante "L" com UM switch: "Hole in One (auto)". Liga DOIS
+          // mecanismos em paralelo, nenhum dos dois depende de toque na tela (então
+          // funciona igual com toque manual ou com o touch record do iOSGods, que só
+          // reproduz toques na janela do JOGO, nunca na nossa):
+          //
+          //   1) Teleporte próprio: uma thread observa a posição da bola sozinha; ao
+          //      detectar que ela começou a se mover (uma tacada foi dada), chama
+          //      SetBallPosition pra encaçapar na hora. Usa só a API pública do
+          //      il2cpp (confirmada exportada nesta build, ver DOSSIE_GOLFBATTLE.md),
+          //      sem Dobby, sem hook de função.
+          //   2) Tentativa de acionar o Hole in One do PRÓPRIO menu do iOSGods: varre
+          //      todas as janelas abertas (inclusive a deles) procurando um botão/
+          //      switch com texto parecido com "hole in one" e, se achar, aciona via
+          //      sendActionsForControlEvents (API do UIKit, não toque sintético — por
+          //      isso não esbarra no mesmo problema de janela por cima). Não dá pra
+          //      chamar o motor de patch deles diretamente (é um sistema fechado,
+          //      config provavelmente baixada/cifrada pelo servidor do iOSGods), mas
+          //      dá pra encontrar o CONTROLE DE UI de verdade e acionar ele.
+          //
+          // PROVENIÊNCIA DOS NOMES (medidos na string table do global-metadata.dat
+          // real desta build, não inventados):
+          //   - "SetBallPosition"  -> método real, confirmado presente
+          //   - "ballPosition" / "BallGfxTransform" -> campos candidatos da bola
+          //   - "holePosition" / "_holePosition"    -> campo candidato do buraco
+          //   - "HoleTrigger" -> classe confirmada real (string exata no metadata)
+          //
+          // O QUE NÃO ESTÁ CONFIRMADO (preciso do log de diagnóstico de um run real
+          // pra fechar isto):
+          //   - Qual classe exatamente possui "SetBallPosition" (pode ser "Ball",
+          //     "BallPhysics", "ClassicGolfBallCollision" ou outra — todas essas
+          //     existem como identificadores reais, mas não sei qual é a dona).
+          //   - Se "holePosition" pertence à classe "HoleTrigger" especificamente.
+          //   - Quantos parâmetros "SetBallPosition" espera (assumi 1, um Vector3) e
+          //     se é instance method ou static.
+          //   - Os limiares de movimento (kMoveThresh/kStillThresh) são um chute
+          //     inicial, não calibrado com valores reais do jogo.
+          //   - O texto EXATO do botão/switch de Hole in One no menu do iOSGods — eu
+          //     nunca vi o menu deles rodando ao vivo. A varredura loga TODO
+          //     botão/switch/label de QUALQUER janela antes de tentar acionar
+          //     qualquer um, então o próximo log mostra o texto real pra eu confirmar.
+
+          #import <UIKit/UIKit.h>
+          #import <Foundation/Foundation.h>
+          #import <objc/runtime.h>
+          #include <dlfcn.h>
+          #include <cstring>
+          #include <cstdio>
+          #include <vector>
+          #include <atomic>
+          #include <cmath>
+          #include <unistd.h>
+          #include <pthread.h>
+
+          #pragma mark - Log
+
+          static NSString *g_logPath = nil;
+
+          static void SetupLogFile() {
+              NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+              g_logPath = [[paths objectAtIndex:0] stringByAppendingPathComponent:@"ks_nexus_diag.log"];
+          }
+
+          static void LogLine(NSString *format, ...) {
+              va_list args; va_start(args, format);
+              NSString *msg = [[NSString alloc] initWithFormat:format arguments:args];
+              va_end(args);
+              NSLog(@"[KSNexus] %@", msg);
+              if (!g_logPath) return;
+              NSString *line = [NSString stringWithFormat:@"[KSNexus] %@\n", msg];
+              NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:g_logPath];
+              if (fh) { [fh seekToEndOfFile]; [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]]; [fh closeFile]; }
+              else    { [line writeToFile:g_logPath atomically:YES encoding:NSUTF8StringEncoding error:nil]; }
+          }
+
+          #pragma mark - API il2cpp (dlsym contra RTLD_DEFAULT — UnityFramework já carregada no processo)
+
+          extern "C" {
+          typedef void*  (*domain_get_t)();
+          typedef void** (*domain_get_assemblies_t)(void*, size_t*);
+          typedef void*  (*assembly_get_image_t)(void*);
+          typedef const char* (*image_get_name_t)(void*);
+          typedef size_t (*image_get_class_count_t)(void*);
+          typedef void*  (*image_get_class_t)(void*, size_t);
+          typedef const char* (*class_get_name_t)(void*);
+          typedef const char* (*class_get_namespace_t)(void*);
+          typedef void*  (*class_get_field_from_name_t)(void*, const char*);
+          typedef void*  (*class_get_fields_t)(void*, void**);
+          typedef const char* (*field_get_name_t)(void*);
+          typedef void*  (*class_get_method_from_name_t)(void*, const char*, int);
+          typedef void   (*field_get_value_t)(void*, void*, void*);
+          typedef void   (*field_set_value_t)(void*, void*, void*);
+          typedef void   (*field_static_get_value_t)(void*, void*);
+          typedef void   (*field_static_set_value_t)(void*, void*);
+          typedef void*  (*runtime_invoke_t)(void*, void*, void**, void**);
+          }
+
+          struct Il2 {
+              domain_get_t domain_get = nullptr;
+              domain_get_assemblies_t domain_get_assemblies = nullptr;
+              assembly_get_image_t assembly_get_image = nullptr;
+              image_get_name_t image_get_name = nullptr;
+              image_get_class_count_t image_get_class_count = nullptr;
+              image_get_class_t image_get_class = nullptr;
+              class_get_name_t class_get_name = nullptr;
+              class_get_namespace_t class_get_namespace = nullptr;
+              class_get_field_from_name_t class_get_field_from_name = nullptr;
+              class_get_fields_t class_get_fields = nullptr;
+              field_get_name_t field_get_name = nullptr;
+              class_get_method_from_name_t class_get_method_from_name = nullptr;
+              field_get_value_t field_get_value = nullptr;
+              field_set_value_t field_set_value = nullptr;
+              field_static_get_value_t field_static_get_value = nullptr;
+              field_static_set_value_t field_static_set_value = nullptr;
+              runtime_invoke_t runtime_invoke = nullptr;
+              bool ok = false;
+          };
+
+          // Macro recebe o campo E o nome bare separados — tentar stringificar
+          // "a.domain_get" direto (#x com x=a.domain_get) ia virar o símbolo errado
+          // "il2cpp_a.domain_get". Bug meu, pego antes de mandar compilar.
+          #define RESOLVE(field, name) ((field) = (decltype(field))dlsym(RTLD_DEFAULT, "il2cpp_" name))
+
+          static Il2 ResolveIl2() {
+              Il2 a;
+              bool ok = true;
+              ok &= (bool)RESOLVE(a.domain_get, "domain_get");
+              ok &= (bool)RESOLVE(a.domain_get_assemblies, "domain_get_assemblies");
+              ok &= (bool)RESOLVE(a.assembly_get_image, "assembly_get_image");
+              ok &= (bool)RESOLVE(a.image_get_name, "image_get_name");
+              ok &= (bool)RESOLVE(a.image_get_class_count, "image_get_class_count");
+              ok &= (bool)RESOLVE(a.image_get_class, "image_get_class");
+              ok &= (bool)RESOLVE(a.class_get_name, "class_get_name");
+              ok &= (bool)RESOLVE(a.class_get_namespace, "class_get_namespace");
+              ok &= (bool)RESOLVE(a.class_get_field_from_name, "class_get_field_from_name");
+              ok &= (bool)RESOLVE(a.class_get_fields, "class_get_fields");
+              ok &= (bool)RESOLVE(a.field_get_name, "field_get_name");
+              ok &= (bool)RESOLVE(a.class_get_method_from_name, "class_get_method_from_name");
+              ok &= (bool)RESOLVE(a.field_get_value, "field_get_value");
+              ok &= (bool)RESOLVE(a.field_set_value, "field_set_value");
+              ok &= (bool)RESOLVE(a.field_static_get_value, "field_static_get_value");
+              ok &= (bool)RESOLVE(a.field_static_set_value, "field_static_set_value");
+              ok &= (bool)RESOLVE(a.runtime_invoke, "runtime_invoke");
+              a.ok = ok;
+              return a;
+          }
+          #undef RESOLVE
+
+          // Varre TODAS as imagens/classes carregadas e devolve as que têm esse nome
+          // simples de classe (sem namespace — não temos como saber o namespace sem
+          // parsear a tabela de tipos do metadata, ver DOSSIE_GOLFBATTLE.md).
+          static std::vector<void*> FindClassesByName(const Il2 &il2, const char* simpleName) {
+              std::vector<void*> out;
+              void* domain = il2.domain_get();
+              if (!domain) return out;
+              size_t n = 0;
+              void** asms = il2.domain_get_assemblies(domain, &n);
+              if (!asms) return out;
+              for (size_t i = 0; i < n; i++) {
+                  void* img = il2.assembly_get_image(asms[i]);
+                  if (!img) continue;
+                  size_t cc = il2.image_get_class_count(img);
+                  for (size_t c = 0; c < cc; c++) {
+                      void* k = il2.image_get_class(img, c);
+                      if (!k) continue;
+                      const char* kn = il2.class_get_name(k);
+                      if (kn && strcmp(kn, simpleName) == 0) out.push_back(k);
+                  }
+              }
+              return out;
+          }
+
+          // Varre TODAS as classes carregadas e devolve as que têm um CAMPO com esse
+          // nome exato — usado pra achar quem é dono de "ballPosition"/"holePosition"
+          // sem precisar adivinhar a classe.
+          static std::vector<void*> FindClassesWithField(const Il2 &il2, const char* fieldName) {
+              std::vector<void*> out;
+              void* domain = il2.domain_get();
+              if (!domain) return out;
+              size_t n = 0;
+              void** asms = il2.domain_get_assemblies(domain, &n);
+              if (!asms) return out;
+              for (size_t i = 0; i < n; i++) {
+                  void* img = il2.assembly_get_image(asms[i]);
+                  if (!img) continue;
+                  size_t cc = il2.image_get_class_count(img);
+                  for (size_t c = 0; c < cc; c++) {
+                      void* k = il2.image_get_class(img, c);
+                      if (!k) continue;
+                      if (il2.class_get_field_from_name(k, fieldName)) out.push_back(k);
+                  }
+              }
+              return out;
+          }
+
+          static const char* const kSingletonCandidates[] = {
+              "Instance", "instance", "_instance", "s_Instance", "Singleton", "_singleton"
+          };
+
+          static void* GetSingleton(const Il2 &il2, void* klass) {
+              for (const char* cand : kSingletonCandidates) {
+                  void* f = il2.class_get_field_from_name(klass, cand);
+                  if (!f) continue;
+                  void* obj = nullptr;
+                  il2.field_static_get_value(f, &obj);
+                  if (obj) return obj;
+              }
+              return nullptr;
+          }
+
+          #pragma mark - Ação: Hole in One automático (sem depender de toque nenhum)
+
+          // Vector3 do Unity é 3 floats (x,y,z) — layout padrão, sem padding extra.
+          struct Vec3 { float x, y, z; };
+
+          static float Dist(const Vec3&a, const Vec3&b) {
+              float dx=a.x-b.x, dy=a.y-b.y, dz=a.z-b.z;
+              return sqrtf(dx*dx+dy*dy+dz*dz);
+          }
+
+          // Resolve ball/hole uma vez (achados ficam cacheados pela sessão do loop —
+          // se o jogo trocar de cena, os ponteiros de classe continuam válidos porque
+          // Il2CppClass* é estável pro tempo de vida do processo; a INSTÂNCIA (via
+          // singleton) é lida de novo a cada tick, essa sim muda).
+          struct Targets { void* ballClass=nullptr; void* setBallPos=nullptr; void* holeClass=nullptr; void* fHolePos=nullptr; bool resolved=false; };
+
+          static Targets ResolveTargets(const Il2& il2) {
+              Targets t;
+              auto holeOwners = FindClassesWithField(il2, "holePosition");
+              if (holeOwners.empty()) holeOwners = FindClassesWithField(il2, "_holePosition");
+              if (!holeOwners.empty()) {
+                  t.holeClass = holeOwners[0];
+                  t.fHolePos = il2.class_get_field_from_name(t.holeClass, "holePosition");
+                  if (!t.fHolePos) t.fHolePos = il2.class_get_field_from_name(t.holeClass, "_holePosition");
+                  LogLine(@"[auto] buraco: classe=%s (de %d candidata(s))", il2.class_get_name(t.holeClass), (int)holeOwners.size());
+              } else {
+                  LogLine(@"[auto] nenhuma classe com campo holePosition/_holePosition encontrada");
+              }
+
+              void* domain = il2.domain_get();
+              size_t n = 0;
+              void** asms = domain ? il2.domain_get_assemblies(domain, &n) : nullptr;
+              for (size_t i = 0; asms && i < n && !t.setBallPos; i++) {
+                  void* img = il2.assembly_get_image(asms[i]);
+                  if (!img) continue;
+                  size_t cc = il2.image_get_class_count(img);
+                  for (size_t c = 0; c < cc; c++) {
+                      void* k = il2.image_get_class(img, c);
+                      if (!k) continue;
+                      void* m = il2.class_get_method_from_name(k, "SetBallPosition", 1);
+                      if (m) { t.ballClass = k; t.setBallPos = m; LogLine(@"[auto] bola: classe=%s (via SetBallPosition)", il2.class_get_name(k)); break; }
+                  }
+              }
+              t.resolved = (t.holeClass && t.fHolePos && t.ballClass && t.setBallPos);
+              if (!t.resolved) LogLine(@"[auto] NÃO resolveu tudo — hole=%d setBallPos=%d", (int)(t.holeClass!=nullptr), (int)(t.setBallPos!=nullptr));
+              return t;
+          }
+
+          // Lê a posição ATUAL da bola. Usa o próprio campo "ballPosition"/"BallGfxTransform"
+          // se existir na classe da bola; senão cai pra ler a posição do buraco como
+          // proxy só pra ter leitura (pior caso, o detector de movimento nunca dispara —
+          // log avisa isso claramente).
+          static bool ReadBallPos(const Il2& il2, const Targets& t, Vec3* out) {
+              void* f = il2.class_get_field_from_name(t.ballClass, "ballPosition");
+              if (!f) f = il2.class_get_field_from_name(t.ballClass, "BallGfxTransform");
+              if (!f) return false;
+              void* inst = GetSingleton(il2, t.ballClass);
+              if (inst) il2.field_get_value(inst, f, out);
+              else      il2.field_static_get_value(f, out);
+              return true;
+          }
+
+          static bool ReadHolePos(const Il2& il2, const Targets& t, Vec3* out) {
+              void* inst = GetSingleton(il2, t.holeClass);
+              if (inst) il2.field_get_value(inst, t.fHolePos, out);
+              else      il2.field_static_get_value(t.fHolePos, out);
+              return true;
+          }
+
+          static void SnapBallToHole(const Il2& il2, const Targets& t, const Vec3& holePos) {
+              void* ballInst = GetSingleton(il2, t.ballClass);
+              void* params[1] = { (void*)&holePos };
+              void* exc = nullptr;
+              il2.runtime_invoke(t.setBallPos, ballInst, params, &exc);
+              if (exc) LogLine(@"[auto] SetBallPosition lançou exceção ao tentar encaçapar");
+              else     LogLine(@"[auto] SNAP! bola -> (%.2f, %.2f, %.2f)", holePos.x, holePos.y, holePos.z);
+          }
+
+          // Thread de fundo: NÃO depende de toque nenhum (nem nosso, nem do replay do
+          // iOSGods) — só observa a posição da bola mudando de frame a frame. Quando
+          // detecta que a bola começou a se mover (uma tacada foi dada), encaçapa na
+          // hora. Limiares (kMoveThresh/kStillThresh) são um CHUTE INICIAL, não
+          // calibrado com valores reais do jogo — o log mostra a distância medida a
+          // cada tick pra dar pra ajustar com números de verdade.
+          static std::atomic<bool> g_armed{false};
+          static const float kMoveThresh  = 0.25f; // unidades Unity — ajustar com o log
+          static const float kStillThresh = 0.05f;
+
+          static void* AutoHoleInOneLoop(void*) {
+              Il2 il2 = ResolveIl2();
+              if (!il2.ok) { LogLine(@"[auto] API il2cpp não resolveu, loop automático não vai rodar"); return nullptr; }
+
+              Targets t = ResolveTargets(il2);
+              Vec3 lastPos{}; bool haveLast = false; bool snappedThisMotion = false;
+              int tick = 0;
+
+              while (true) {
+                  usleep(120 * 1000); // ~8 ticks/s
+                  if (!g_armed.load()) { haveLast = false; snappedThisMotion = false; continue; }
+                  if (!t.resolved) { t = ResolveTargets(il2); if (!t.resolved) continue; }
+
+                  Vec3 curPos{};
+                  if (!ReadBallPos(il2, t, &curPos)) { LogLine(@"[auto] não consegui ler a posição da bola neste tick"); continue; }
+
+                  if (haveLast) {
+                      float d = Dist(curPos, lastPos);
+                      if (++tick % 25 == 0) LogLine(@"[auto] delta de posição observado: %.4f (limiar de movimento=%.2f)", d, kMoveThresh);
+
+                      if (!snappedThisMotion && d > kMoveThresh) {
+                          Vec3 holePos{};
+                          ReadHolePos(il2, t, &holePos);
+                          SnapBallToHole(il2, t, holePos);
+                          snappedThisMotion = true;
+                      } else if (snappedThisMotion && d < kStillThresh) {
+                          snappedThisMotion = false; // bola parou de novo, pronto pra próxima tacada
+                      }
+                  }
+                  lastPos = curPos;
+                  haveLast = true;
+              }
+              return nullptr;
+          }
+
+          #pragma mark - Tentativa de acionar o Hole in One do MENU DO iOSGods (best-effort)
+          //
+          // Não dá pra chamar o motor de patch deles diretamente (é um sistema
+          // fechado, config provavelmente baixada/cifrada pelos servidores do
+          // iOSGods — ver DOSSIE_GOLFBATTLE.md). O que DÁ pra fazer: achar o
+          // controle de UI de verdade que eles mesmos desenham na tela (o botão/
+          // switch do menu deles) e disparar a ação dele via sendActionsForControlEvents,
+          // que é a API do próprio UIKit — não synthetic touch, não depende de
+          // coordenada nem de qual janela está "em cima". Isso contorna o problema
+          // do touch record só bater na janela errada, porque não usa toque nenhum.
+          //
+          // NÃO CONFIRMADO: eu nunca vi o menu deles rodando ao vivo, então não sei o
+          // texto exato do botão/switch de Hole in One (pode ser ícone sem texto,
+          // pode estar dentro de uma tabela criada em runtime a partir da config
+          // deles). Por isso isto primeiro LOGA tudo que acha (todo UIButton/UISwitch
+          // de QUALQUER janela, com texto e accessibilityLabel) antes de tentar
+          // acionar — manda o log depois de abrir o menu deles pelo menos uma vez,
+          // pra eu confirmar o texto certo e travar isso de vez.
+
+          static NSString *LowerOrNil(NSString *s) { return s ? [s lowercaseString] : nil; }
+
+          static BOOL LooksLikeHoleInOne(NSString *text) {
+              NSString *t = LowerOrNil(text);
+              if (!t) return NO;
+              return [t containsString:@"hole in one"] || [t containsString:@"hole-in-one"] ||
+                     [t containsString:@"holeinone"] || ([t containsString:@"hole"] && [t containsString:@"one"]);
+          }
+
+          static void WalkAndTryActivate(UIView *view, int depth) {
+              if (!view || depth > 25) return; // limite de profundidade, nunca recursão infinita
+
+              if ([view isKindOfClass:[UIButton class]]) {
+                  UIButton *b = (UIButton *)view;
+                  NSString *title = [b currentTitle];
+                  NSString *acc = b.accessibilityLabel;
+                  if (title.length || acc.length) {
+                      LogLine(@"[menu-scan] UIButton título='%@' accessibility='%@' frame=%@",
+                               title ?: @"", acc ?: @"", NSStringFromCGRect(b.frame));
+                  }
+                  if (LooksLikeHoleInOne(title) || LooksLikeHoleInOne(acc)) {
+                      LogLine(@"[menu-scan] *** candidato a botão Hole in One do iOSGods, acionando via sendActionsForControlEvents ***");
+                      [b sendActionsForControlEvents:UIControlEventTouchUpInside];
+                  }
+              } else if ([view isKindOfClass:[UISwitch class]]) {
+                  UISwitch *sw = (UISwitch *)view;
+                  NSString *acc = sw.accessibilityLabel;
+                  if (acc.length) LogLine(@"[menu-scan] UISwitch accessibility='%@' on=%d frame=%@", acc, sw.isOn, NSStringFromCGRect(sw.frame));
+                  if (LooksLikeHoleInOne(acc) && !sw.isOn) {
+                      LogLine(@"[menu-scan] *** candidato a switch Hole in One do iOSGods, ligando ***");
+                      [sw setOn:YES animated:NO];
+                      [sw sendActionsForControlEvents:UIControlEventValueChanged];
+                  }
+              } else if ([view isKindOfClass:[UILabel class]]) {
+                  UILabel *l = (UILabel *)view;
+                  if (l.text.length && LooksLikeHoleInOne(l.text)) {
+                      LogLine(@"[menu-scan] UILabel com texto suspeito de Hole in One: '%@' frame=%@ (procurando controle irmão perto)", l.text, NSStringFromCGRect(l.frame));
+                  }
+              }
+
+              for (UIView *sub in view.subviews) WalkAndTryActivate(sub, depth + 1);
+          }
+
+          // Varre TODAS as janelas do app (a nossa e as de qualquer outro framework,
+          // incluindo o menu do iGameGod se estiver visível) e loga/tenta acionar.
+          static void ScanAllWindowsForIOSGodsMenu() {
+              LogLine(@"===== varredura de janelas por um Hole in One de terceiros =====");
+              NSArray<UIWindow *> *windows = nil;
+              if (@available(iOS 13.0, *)) {
+                  NSMutableArray<UIWindow *> *all = [NSMutableArray array];
+                  for (UIScene *sc in UIApplication.sharedApplication.connectedScenes) {
+                      if ([sc isKindOfClass:[UIWindowScene class]]) [all addObjectsFromArray:((UIWindowScene *)sc).windows];
+                  }
+                  windows = all;
+              }
+              if (windows.count == 0) windows = UIApplication.sharedApplication.windows;
+              LogLine(@"%d janela(s) encontradas no total", (int)windows.count);
+              for (UIWindow *w in windows) {
+                  LogLine(@"-- janela classe=%s nível=%g --", object_getClassName(w), (double)w.windowLevel);
+                  WalkAndTryActivate(w, 0);
+              }
+              LogLine(@"===== fim da varredura =====");
+          }
+
+          // Roda a varredura de janelas em loop enquanto o switch estiver ligado —
+          // precisa ser na main thread porque mexe em UIView/UIWindow (UIKit não é
+          // thread-safe fora da main thread). Por isso aqui é dispatch_async pra main
+          // queue a cada 2s, não uma pthread separada tocando UIKit direto.
+          static void StartIOSGodsMenuScanLoop() {
+              dispatch_async(dispatch_get_main_queue(), ^{
+                  if (g_armed.load()) ScanAllWindowsForIOSGodsMenu();
+                  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                      StartIOSGodsMenuScanLoop();
+                  });
+              });
+          }
+
+          #pragma mark - Menu "L" (UIKit puro, sem risco nenhum de il2cpp aqui)
+
+          @interface LunarMenuWindow : UIWindow
+          @property (nonatomic, strong) UIButton* toggle;
+          @property (nonatomic, strong) UIView*   panel;
+          @end
+
+          @implementation LunarMenuWindow
+
+          - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+              UIView *hitView = [super hitTest:point withEvent:event];
+              if (hitView == self.toggle || [hitView isDescendantOfView:self.panel]) return hitView;
+              if (hitView == self || hitView == self.rootViewController.view) return nil;
+              return hitView;
+          }
+
+          - (instancetype)init {
+              if ((self = [super initWithFrame:UIScreen.mainScreen.bounds])) {
+                  self.windowLevel = UIWindowLevelAlert + 1;
+                  self.backgroundColor = UIColor.clearColor;
+                  self.rootViewController = [[UIViewController alloc] init];
+                  self.rootViewController.view.backgroundColor = UIColor.clearColor;
+
+                  self.toggle = [UIButton buttonWithType:UIButtonTypeSystem];
+                  self.toggle.frame = CGRectMake(20, 100, 56, 56);
+                  self.toggle.layer.cornerRadius = 28;
+                  self.toggle.backgroundColor = [UIColor colorWithWhite:0 alpha:0.75];
+                  [self.toggle setTitle:@"L" forState:UIControlStateNormal];
+                  [self.toggle setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+                  [self.toggle addTarget:self action:@selector(togglePanel) forControlEvents:UIControlEventTouchUpInside];
+                  [self.rootViewController.view addSubview:self.toggle];
+
+                  self.panel = [[UIView alloc] initWithFrame:CGRectMake(20, 170, 260, 120)];
+                  self.panel.backgroundColor = [UIColor colorWithWhite:0 alpha:0.88];
+                  self.panel.layer.cornerRadius = 12;
+                  self.panel.hidden = YES;
+                  [self.rootViewController.view addSubview:self.panel];
+
+                  UILabel* lbl = [[UILabel alloc] initWithFrame:CGRectMake(15, 10, 230, 20)];
+                  lbl.text = @"KS NEXUS"; lbl.textColor = UIColor.lightGrayColor; lbl.font = [UIFont systemFontOfSize:11];
+                  [self.panel addSubview:lbl];
+
+                  UILabel* hioLbl = [[UILabel alloc] initWithFrame:CGRectMake(15, 40, 170, 30)];
+                  hioLbl.text = @"⛳ Hole in One (auto)"; hioLbl.textColor = UIColor.whiteColor; hioLbl.font = [UIFont systemFontOfSize:14];
+                  [self.panel addSubview:hioLbl];
+
+                  UISwitch* sw = [[UISwitch alloc] initWithFrame:CGRectMake(190, 35, 51, 31)];
+                  sw.onTintColor = [UIColor colorWithRed:0.8 green:0.2 blue:0.2 alpha:1];
+                  [sw addTarget:self action:@selector(onSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+                  [self.panel addSubview:sw];
+
+                  UILabel* info = [[UILabel alloc] initWithFrame:CGRectMake(15, 75, 230, 40)];
+                  info.text = @"Liga ANTES da tacada. Tenta 2 jeitos: teleporte próprio + aciona o Hole in One do menu do iOSGods se achar. Não depende de toque (funciona com o touch record também).";
+                  info.numberOfLines = 0;
+                  info.textColor = UIColor.lightGrayColor;
+                  info.font = [UIFont systemFontOfSize:10];
+                  [self.panel addSubview:info];
+              }
+              return self;
+          }
+
+          - (void)togglePanel { self.panel.hidden = !self.panel.hidden; }
+
+          - (void)onSwitchChanged:(UISwitch*)sw {
+              g_armed.store(sw.isOn);
+              LogLine(@"Hole in One automático: %s", sw.isOn ? "LIGADO" : "DESLIGADO");
+          }
+
+          @end
+
+          __attribute__((constructor))
+          static void on_load() {
+              SetupLogFile();
+              LogLine(@"dylib carregado, pid=%d", (int)getpid());
+
+              pthread_t t;
+              pthread_create(&t, nullptr, AutoHoleInOneLoop, nullptr);
+              pthread_detach(t);
+
+              dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                  static LunarMenuWindow* menu = nil;
+                  menu = [[LunarMenuWindow alloc] init];
+                  menu.hidden = NO;
+                  LogLine(@"menu pronto");
+                  StartIOSGodsMenuScanLoop(); // só começa a varrer depois que o app estabilizou
+              });
+          }
+
+          KSNEXUS_EOF
+
+      - name: Compilar GolfBattlePlus.dylib
+        run: |
+          xcrun -sdk iphoneos clang++ -arch arm64 -dynamiclib -fobjc-arc -fblocks \
+            -std=c++17 -O2 -miphoneos-version-min=15.0 \
+            -install_name @rpath/GolfBattlePlus.dylib \
+            -framework Foundation -framework UIKit \
+            -o GolfBattlePlus.dylib src/main.mm
+
+      - name: Verificar o arquivo gerado
+        run: |
+          ls -la GolfBattlePlus.dylib
+          lipo -info GolfBattlePlus.dylib
+          otool -L GolfBattlePlus.dylib
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GolfBattlePlus
+          path: GolfBattlePlus.dylib
